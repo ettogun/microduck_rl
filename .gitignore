@@ -38,3 +38,12 @@ backup_onnx/
 logdir/.claude/
 logdir/
 logdir/.claude/worktrees/
+
+# Agent worktrees (harness-managed, not project source)
+.claude/
+
+# Demo media: regenerable from the HF checkpoints via scripts/render_policy.py
+# (demo/RUNS.md records the job ids, repos and exact commands). Kept out of git
+# for the same reason *.pt and *.onnx are — derived binaries, ~17 MB a round.
+demo/**/*.mp4
+demo/**/*.png
