@@ -316,3 +316,29 @@ def test_airborne_curriculum_finishes_before_the_run_does():
     """Weaning must complete with training left over, or the last policy the run
     produces has never had to take off on its own."""
     assert AIRBORNE_STAGES[-1]["step"] <= 2400 * NUM_STEPS_PER_ENV
+
+
+# ── Regressions from round 2 ─────────────────────────────────────────────────
+
+def test_heading_hold_std_spans_the_drift_it_must_correct():
+    """Round 2 shipped std=0.35 against a MEASURED 70 deg drift, which scores
+    exp(-(1.22/0.35)^2) ~= 5e-6: past ~45 deg the gradient is dead and the
+    policy can never steer back. heading_hold topped out at 0.23 of max. A
+    tracking std must span the error actually made, not the error wished for."""
+    cfg = make_microduck_wild_env_cfg("shuffle")
+    std = cfg.rewards["heading_hold"].params["std"]
+    worst_drift = math.radians(70.0)          # measured over 12 s, 64 envs
+    assert math.exp(-(worst_drift ** 2) / std ** 2) > 0.15, (
+        f"std={std} leaves no gradient at the drift this policy actually makes"
+    )
+
+
+def test_forward_progress_is_heading_invariant():
+    """reset_base randomises spawn yaw over the full circle, so a WORLD-axis
+    delta is a random projection of the robot's motion: it averages to ~zero and
+    can go negative. Round 2's hop-fwd logged hop_progress = -0.006 while really
+    travelling 2.74 m in 12 s. The term must read body-frame forward."""
+    import inspect
+    src = inspect.getsource(microduck_mdp.airborne_forward_progress)
+    assert "root_link_lin_vel_b" in src, "must integrate BODY-frame forward velocity"
+    assert "root_link_pos_w[:, 0]" not in src, "world-x is not 'forward' under yaw randomisation"

@@ -233,10 +233,17 @@ def make_microduck_wild_env_cfg(
         # Angle-based, not yaw-RATE based: penalising the rate only says "never
         # turn", which leaves the policy unable to steer BACK once it has
         # drifted. Holding the angle lets a drift be corrected.
+        # std must span the error the policy ACTUALLY makes, not the error we
+        # wish it made. Run 1 shipped std=0.35 against a measured 70 deg drift:
+        # exp(-(1.22/0.35)^2) = 0.000005, so once it drifted past ~45 deg the
+        # gradient was dead and it could never steer back — heading_hold topped
+        # out at 0.23 of maximum. This is the taunt's std bug mirrored (too
+        # TIGHT rather than too wide). At std=1.0 a 70 deg error still scores
+        # 0.22, so there is a slope to climb all the way home.
         cfg.rewards["heading_hold"] = RewardTermCfg(
             func=microduck_mdp.heading_hold_reward,
-            weight=2.0,
-            params={"std": 0.35},
+            weight=3.0,
+            params={"std": 1.0},
         )
         # free_radius must exceed the sway's own displacement or this fights the
         # dance: 2.5 cm of sway inside an 8 cm free radius costs exactly zero.

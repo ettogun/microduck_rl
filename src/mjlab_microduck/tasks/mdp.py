@@ -7520,13 +7520,16 @@ def airborne_forward_progress(
     which is what keeps it from hopping in place.
     """
     asset: Entity = env.scene[asset_cfg.name]
-    x = asset.data.root_link_pos_w[:, 0]
-    if not hasattr(env, "_hop_prev_x"):
-        env._hop_prev_x = x.clone()
-    fresh = env.episode_length_buf <= 1
-    env._hop_prev_x[fresh] = x[fresh]
-    delta = (x - env._hop_prev_x).clamp(-max_step_gain, max_step_gain)
-    env._hop_prev_x = x.clone()
+    # BODY-forward, not world x. reset_base randomises spawn yaw over the full
+    # circle, so a world-axis delta is a random projection of the robot's actual
+    # motion: it averages to ~zero across envs and can come out NEGATIVE. The
+    # first hop-fwd run logged hop_progress = -0.006 while genuinely travelling
+    # 2.74 m in 12 s, because this term was reading the wrong axis. Integrating
+    # body-frame forward velocity is heading-invariant and needs no per-env
+    # reference position to reset.
+    delta = (asset.data.root_link_lin_vel_b[:, 0] * env.step_dt).clamp(
+        -max_step_gain, max_step_gain
+    )
 
     quat = asset.data.root_link_quat_w
     cos_tilt = torch.nan_to_num(
