@@ -138,7 +138,8 @@ class PolicyInference:
                  sitstand_onnx_path=None,
                  kick_left_onnx_path=None, kick_right_onnx_path=None,
                  roulade_onnx_path=None,
-                 kick_duration=3.0, roulade_duration=2.0):
+                 kick_duration=3.0, roulade_duration=2.0,
+                 taunt_amplitude=0.0, taunt_freq=0.8):
         self.model = model
         self.data = data
         self.action_scale = action_scale
@@ -324,6 +325,14 @@ class PolicyInference:
 
         # Velocity command [lin_vel_x, lin_vel_y, ang_vel_z] — controls walking / policy switching
         self.vel_cmd = np.zeros(3, dtype=np.float32)
+        # Taunt (dance) drive. The taunt policies were trained against
+        # OscillatingVelocityCommand: the dance IS the twist command, not
+        # something baked into the weights. A static twist -- and zero in
+        # particular, which they never saw (rel_standing_envs=0.0) -- leaves
+        # them standing still. Regenerate the same sinusoid here.
+        self.taunt_amplitude = float(taunt_amplitude)
+        self.taunt_freq = float(taunt_freq)
+        self.taunt_time = 0.0
         # Key-press step sizes and limits (overridden per mode in main())
         self.vel_step_x = 0.05
         self.vel_step_y = 0.05
@@ -400,7 +409,14 @@ class PolicyInference:
             cmd = np.zeros(13, dtype=np.float32)
             # twist slot (or phase encoding for ground_pick — overwritten there)
             if self.current_policy == "walking":
-                cmd[0:3] = self.vel_cmd
+                if self.taunt_active:
+                    # vy(t) = amplitude * cos(2*pi*f*t); vx = wz = 0. Matches
+                    # OscillatingVelocityCommand._update_command in mdp.py.
+                    cmd[1] = self.taunt_amplitude * math.cos(
+                        2.0 * math.pi * self.taunt_freq * self.taunt_time
+                    )
+                else:
+                    cmd[0:3] = self.vel_cmd
             elif self.current_policy == "sit" and self.is_sitstand:
                 # Sitstand posture flag: 1 = sit, 0 = stand. NOT zeros — the
                 # all-zero twist is the STAND command for this policy, which is
@@ -443,6 +459,8 @@ class PolicyInference:
             return  # Don't switch during slope mode
         if self.behavior_mode is not None:
             return  # Don't switch during a kick/roulade
+        if self.taunt_active:
+            return  # The dance drives twist directly; vel_cmd stays zero
 
         magnitude = float(np.linalg.norm(self.vel_cmd))
         new_policy = "standing" if magnitude <= self.switch_threshold else "walking"
@@ -699,6 +717,18 @@ class PolicyInference:
         foot = behavior.split("_")[1]
         print(f"Ball placed at ({bx:.3f}, {by:.3f}) in front of the {foot} foot")
 
+    @property
+    def taunt_active(self) -> bool:
+        """True when a taunt policy is being driven by the built-in oscillator."""
+        return self.taunt_amplitude > 0.0 and self.behavior_mode is None
+
+    def update_taunt(self, dt: float):
+        """Advance the dance clock and rewrite the twist command."""
+        if not self.taunt_active:
+            return
+        self.taunt_time += dt
+        self._update_command()
+
     def update_behavior(self, dt: float):
         """Advance the behavior timer; hand back to walking/standing when done."""
         if self.behavior_mode is None:
@@ -830,6 +860,15 @@ def main():
                         help="Use the unified 13D command obs layout (twist+head_pose+body_pose). "
                              "Required for policies trained with the new pose-command-tracking setup. "
                              "Old policies (51D obs, head_offset added to ctrl) need this flag OFF.")
+    parser.add_argument("--taunt-amplitude", type=float, default=0.0,
+                        help="Drive a taunt (dance) policy with the sway command it was trained on: "
+                             "vy(t) = amplitude * cos(2*pi*freq*t), peak lateral speed in m/s. "
+                             "The dance lives in the COMMAND, not the weights — without this the "
+                             "duck just stands there. Requires --new-cmd-obs. "
+                             "Trained values: groove/stare 0.10, strut 0.20.")
+    parser.add_argument("--taunt-freq", type=float, default=0.8,
+                        help="Taunt sway frequency in Hz (default: 0.8). "
+                             "Trained values: groove/stare 0.8, strut 0.6.")
     parser.add_argument("--current-limit", type=float, default=1.75,
                         help="XL330 firmware current limit [A]. Actuator torque is clipped to "
                              "+/- current_limit * kt (kt from the bam package), matching the "
@@ -850,6 +889,10 @@ def main():
         parser.error("--sitstand policies use the unified 13D command obs (61D); add --new-cmd-obs")
     if (args.kick_left or args.kick_right or args.roulade) and not args.new_cmd_obs:
         parser.error("--kick-left/--kick-right/--roulade policies use the unified 13D command obs (61D); add --new-cmd-obs")
+    if args.taunt_amplitude > 0.0 and not args.new_cmd_obs:
+        parser.error("--taunt-amplitude drives the 13D twist slot (61D obs); add --new-cmd-obs")
+    if args.taunt_amplitude > 0.0 and not args.walking:
+        parser.error("--taunt-amplitude needs the taunt policy loaded via --walking")
     if (args.kick_left or args.kick_right or args.roulade) and args.roller:
         parser.error("kick/roulade policies are trained on the walking robot, not the roller model")
 
@@ -938,6 +981,8 @@ def main():
         roulade_onnx_path=args.roulade,
         kick_duration=args.kick_duration,
         roulade_duration=args.roulade_duration,
+        taunt_amplitude=args.taunt_amplitude,
+        taunt_freq=args.taunt_freq,
     )
     policy.set_vel_cmd(args.lin_vel_x, args.lin_vel_y, args.ang_vel_z)
 
@@ -1256,6 +1301,7 @@ def main():
 
                 policy.update_ground_pick_phase(actual_dt)
                 policy.update_behavior(actual_dt)
+                policy.update_taunt(actual_dt)
 
                 if policy_enabled:
                     action = policy.infer()

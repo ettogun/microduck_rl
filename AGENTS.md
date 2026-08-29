@@ -207,6 +207,16 @@ Never launch a long run without one.
   regardless of behavior, so interpret against the weight schedule.
 - Budgets: simple episodic tricks ≈ 1000 iters at 4096 envs; gaits and
   curriculum-heavy recovery need 4000–6000.
+- **Always size `--timeout` to the run** — never leave it at the 12 h default
+  for a 4 h job. HF Jobs cannot detect a STALLED process: a hung run reports
+  `RUNNING` with no traceback and no exit while billing at full rate, and only
+  the timeout reclaims it. `taunt_stare` froze mid-iteration (log stuck at
+  `Time elapsed: 01:55:30`, checkpoint uploads stopped) and burned ~6 h doing
+  nothing. Set timeout ≈ measured s/iter × iterations × 1.3.
+- **Check progress, not status.** `status == RUNNING` proves nothing. The
+  honest signal is whether the newest checkpoint's timestamp is advancing; if
+  it is several checkpoint-intervals stale, the job is wedged. Killing it is
+  safe — checkpoints already pushed to the Hub survive.
 - **Measure before theorizing.** When a run "fails", run a headless eval of the
   actual checkpoint (per-spawn-type batteries, end-state clusters, angular-rate
   profiles) before changing rewards: past "failures" turned out to be early
