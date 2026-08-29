@@ -1062,11 +1062,13 @@ def main():
     # Keys come from the TERMINAL (raw stdin, see TerminalInput) — not from the
     # MuJoCo viewer window, whose keypresses also fire built-in visualization
     # shortcuts. `key` is a symbolic name: "up"/"down"/"left"/"right", " ", or
-    # a lowercase letter.
+    # a lowercase letter. Layout is QWERTY: WASD aliases the arrow keys.
+    _WASD_TO_ARROW = {"w": "up", "s": "down", "a": "left", "d": "right"}
     quit_requested = False
 
     def handle_key(key):
         nonlocal policy_enabled, quit_requested
+        key = _WASD_TO_ARROW.get(key, key)
         try:
             if key == "up":
                 if policy.head_mode:
@@ -1135,7 +1137,7 @@ def main():
                 policy.trigger_behavior("kick_right")
             elif key == "r":
                 policy.trigger_behavior("roulade")
-            elif key == "q":
+            elif key == "x":
                 quit_requested = True
                 print("Quit requested")
             elif key == "y":
@@ -1150,7 +1152,7 @@ def main():
                 policy.toggle_body_pose_mode()
             elif key == "p":
                 random_push()
-            elif key == "a":
+            elif key == "q":
                 if policy.head_mode:
                     policy.head_offset[3] = np.clip(policy.head_offset[3] + policy.head_step, -policy.head_max, policy.head_max)
                     policy._update_command()
@@ -1175,7 +1177,7 @@ def main():
                     print(f"Head offset: neck={policy.head_offset[0]:.2f} pitch={policy.head_offset[1]:.2f} yaw={policy.head_offset[2]:.2f} roll={policy.head_offset[3]:.2f}")
                 elif policy.body_pose_mode and policy.new_cmd_obs:
                     policy.bump_body("yaw", policy.body_cmd_step_angle)
-            elif key == "s":
+            elif key == "c":
                 if policy.head_mode:
                     policy.head_offset[0] = np.clip(policy.head_offset[0] - policy.head_step, -policy.head_max, policy.head_max)
                     policy._update_command()
@@ -1186,15 +1188,16 @@ def main():
             print(f"Key press error: {e}")
 
     print("\nKeyboard controls (type in THIS terminal — the viewer window no longer captures keys):")
+    print("  QWERTY layout: W/S/A/D are aliases for UP/DOWN/LEFT/RIGHT arrows in every mode.")
     print("  [ Velocity mode (default) ]")
-    print("  UP arrow:         increase lin_vel_x (push/accelerate)")
-    print("  DOWN arrow:       decrease lin_vel_x (0=coast, negative=brake)")
+    print("  UP arrow / W:     increase lin_vel_x (push/accelerate)")
+    print("  DOWN arrow / S:   decrease lin_vel_x (0=coast, negative=brake)")
     if args.roller:
-        print("  LEFT/RIGHT arrow: turn left/right (ang_vel_z heading error)")
-        print("  A / E:            turn left/right (ang_vel_z, incremental)")
+        print("  LEFT/RIGHT (A/D): turn left/right (ang_vel_z heading error)")
+        print("  Q / E:            turn left/right (ang_vel_z, incremental)")
     else:
-        print("  LEFT/RIGHT arrow: strafe left/right (lin_vel_y)")
-        print("  A / E:            turn left/right (ang_vel_z)")
+        print("  LEFT/RIGHT (A/D): strafe left/right (lin_vel_y)")
+        print("  Q / E:            turn left/right (ang_vel_z)")
     print("  SPACE:            coast (zero all commands)")
     print("  T:                toggle policy inference on/off (paused = motors hold last target)")
     print("  G:                trigger ground pick (requires --ground-pick)")
@@ -1203,19 +1206,19 @@ def main():
     print("  L:                kick with RIGHT foot (requires --kick-right)")
     print("  R:                roulade / forward roll (requires --roulade)")
     print(f"  P:                random push (trunk vel = {PUSH_MAX:.1f} m/s in random direction)")
-    print("  Q:                quit")
+    print("  X:                quit")
     print("  [ Body pose mode — press B to toggle ]")
-    print(f"  UP/DOWN arrow:    Δz ±10mm  (max ±{BODY_CMD_MAX_Z*1000:.0f}mm)")
-    print(f"  LEFT/RIGHT arrow: Δpitch ±10°  (max ±{math.degrees(BODY_CMD_MAX_ANGLE):.0f}°)")
-    print(f"  A / E:            Δroll ±10°  (max ±{math.degrees(BODY_CMD_MAX_ANGLE):.0f}°)")
+    print(f"  UP/DOWN (W/S):    Δz ±10mm  (max ±{BODY_CMD_MAX_Z*1000:.0f}mm)")
+    print(f"  LEFT/RIGHT (A/D): Δpitch ±10°  (max ±{math.degrees(BODY_CMD_MAX_ANGLE):.0f}°)")
+    print(f"  Q / E:            Δroll ±10°  (max ±{math.degrees(BODY_CMD_MAX_ANGLE):.0f}°)")
     if args.new_cmd_obs:
-        print(f"  Z / S:            Δyaw ±10°  (new_cmd_obs only, max ±{math.degrees(BODY_CMD_MAX_ANGLE):.0f}°)")
+        print(f"  Z / C:            Δyaw ±10°  (new_cmd_obs only, max ±{math.degrees(BODY_CMD_MAX_ANGLE):.0f}°)")
     print("  SPACE:            reset body pose to zero")
     print("  [ Head mode — press H to toggle ]")
-    print("  Z / S:            neck_pitch ±step")
-    print("  UP/DOWN arrow:    head_pitch ±step")
-    print("  LEFT/RIGHT arrow: head_yaw ±step")
-    print("  A / E:            head_roll ±step")
+    print("  Z / C:            neck_pitch ±step")
+    print("  UP/DOWN (W/S):    head_pitch ±step")
+    print("  LEFT/RIGHT (A/D): head_yaw ±step")
+    print("  Q / E:            head_roll ±step")
     print("  SPACE:            reset head offset to zero")
 
     with TerminalInput() as term, \
