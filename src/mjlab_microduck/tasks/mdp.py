@@ -7186,3 +7186,478 @@ def roulade_lateral_velocity_penalty(
     """Body-frame lateral (y) linear velocity² — keeps the roll straight."""
     asset: Entity = env.scene[asset_cfg.name]
     return torch.nan_to_num(asset.data.root_link_lin_vel_b[:, 1].pow(2), nan=0.0)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# TAUNT — the cocky side-to-side shuffle (microduck_taunt_env_cfg.py)
+#
+# DESIGN NOTE, because this task is unlike every other one in this repo:
+# "looks cocky" has no measurable success criterion. Velocity tracking, pose
+# landing, roll completion, kick speed — all checkable. Swagger is not. So the
+# reward below is a GUESS at what reads as taunting, and PPO will satisfy that
+# guess to the letter while ignoring whatever the guess failed to encode. Expect
+# the gap between "what I wrote down" and "what looks smug" to be where this
+# fails, and read the video, not the reward curve.
+#
+# The one structural decision worth keeping: the shuffle is expressed as a
+# time-varying lin_vel_y COMMAND rather than as a bespoke phase clock plus a
+# matching sway reward. That way mjlab's existing track_linear_velocity rewards
+# the sway for free and the proven walking recipe supplies the gait, so only the
+# STYLE (what the head does) needs new reward terms.
+# ═════════════════════════════════════════════════════════════════════════════
+
+
+class OscillatingVelocityCommand(VelocityCommandCommandOnly):
+    """Twist command whose lateral velocity is a sinusoid — the dance IS the command.
+
+        vy(t) = amplitude * cos(2*pi*f*t + phi0),   vx = 0,  wz = 0
+
+    Per-env random `f` (within `freq_range`) and phase offset de-correlate the
+    envs. `t` is per-env time since reset, so an episode always starts at a
+    well-defined point in the cycle.
+
+    Net lateral displacement integrates to zero over a cycle, so the robot
+    shuffles IN PLACE without needing a spawn-position reference or a
+    stay-in-place penalty — one less piece of per-episode state to get wrong.
+    """
+
+    cfg: "OscillatingVelocityCommandCfg"
+
+    def __init__(self, cfg: "OscillatingVelocityCommandCfg", env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        self._freq = torch.full(
+            (self.num_envs,), float(cfg.freq_range[0]), device=self.device
+        )
+        self._phi0 = torch.zeros(self.num_envs, device=self.device)
+
+    def _time(self) -> torch.Tensor:
+        return self._env.episode_length_buf.float() * self._env.step_dt
+
+    @property
+    def phase(self) -> torch.Tensor:
+        """Cycle phase in [0, 1) per env; style rewards lock their motion to it."""
+        return torch.frac(self._freq * self._time() + self._phi0 / (2.0 * math.pi))
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        super()._resample_command(env_ids)
+        n = len(env_ids)
+        if n == 0:
+            return
+        self._freq[env_ids] = torch.empty(n, device=self.device).uniform_(
+            *self.cfg.freq_range
+        )
+        self._phi0[env_ids] = torch.empty(n, device=self.device).uniform_(
+            0.0, 2.0 * math.pi
+        )
+
+    def _update_command(self) -> None:
+        super()._update_command()
+        t = self._time()
+        self.vel_command_b[:, 0] = 0.0
+        self.vel_command_b[:, 1] = self.cfg.amplitude * torch.cos(
+            2.0 * math.pi * self._freq * t + self._phi0
+        )
+        self.vel_command_b[:, 2] = 0.0
+        # The base class zeroes standing envs at the END of its _update_command;
+        # we just overwrote the whole command, so re-apply that.
+        standing = self.is_standing_env.nonzero(as_tuple=False).flatten()
+        if len(standing):
+            self.vel_command_b[standing, :] = 0.0
+
+
+@dataclass(kw_only=True)
+class OscillatingVelocityCommandCfg(VelocityCommandCommandOnlyCfg):
+    """Peak lateral speed (m/s) and sway frequency band (Hz).
+
+    Displacement amplitude is amplitude / (2*pi*f) — e.g. 0.10 m/s at 0.8 Hz is
+    a +/-2 cm sway. The feet sit at +/-4.1 cm, so going much past ~0.25 m/s at
+    0.6 Hz pushes the CoM outside the stance and forces real stepping.
+    """
+
+    amplitude: float = 0.10
+    freq_range: tuple[float, float] = (0.8, 0.8)
+
+    def build(self, env: ManagerBasedRlEnv) -> "OscillatingVelocityCommand":
+        return OscillatingVelocityCommand(self, env)
+
+
+def _taunt_neck_ids(env: ManagerBasedRlEnv, asset, pattern: str, key: str):
+    """Cache (joint ids, backlash ids, backlash mask) for one neck joint pattern.
+
+    Mirrors head_pose_tracking's backlash handling: on backlash models the
+    measured angle is servo + play, which is also what the encoder obs reports.
+    Measuring the servo alone would penalise the policy for correcting what it
+    sees (an AGENTS.md invariant).
+    """
+    attr = f"_taunt_ids_{key}"
+    if not hasattr(env, attr):
+        ids, names = asset.find_joints_by_actuator_names([pattern])
+        name_to_id = {n: i for i, n in enumerate(asset.joint_names)}
+        bl = [name_to_id.get(f"passive_{n}_backlash") for n in names]
+        setattr(env, attr, (
+            torch.tensor(ids, device=env.device, dtype=torch.long),
+            torch.tensor([0 if b is None else b for b in bl],
+                         device=env.device, dtype=torch.long),
+            torch.tensor([0.0 if b is None else 1.0 for b in bl], device=env.device),
+        ))
+    return getattr(env, attr)
+
+
+def _taunt_measure(asset, ids, bl_ids, bl_mask) -> torch.Tensor:
+    jp = asset.data.joint_pos
+    return (jp[:, ids] + jp[:, bl_ids] * bl_mask) - asset.data.default_joint_pos[:, ids]
+
+
+def head_world_still(
+    env: ManagerBasedRlEnv,
+    std: float = 1.5,
+    body_names: tuple[str, ...] = ("(bottom_head_shell|jaw_soft)",),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Gaussian on the head's WORLD angular speed — the head as a fixed point.
+
+    This is the taunt: the body shuffles, the head does not move. Penalising
+    rotation RATE keeps the heading put without any latched per-episode
+    reference to reset or accumulate.
+
+    Returns (N,) in [0, 1] — use a POSITIVE weight.
+
+    DO-NOTHING HAZARD: a robot standing perfectly still scores 1.0 here for
+    free. That is only safe while this term's weight stays well under the sway
+    reward beside it (track_linear_velocity), so standing still forfeits more
+    than it gains. If you retune either one, compare reward MASS, not weights.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    if not hasattr(env, "_taunt_head_body_ids"):
+        ids, _ = asset.find_bodies(list(body_names))
+        env._taunt_head_body_ids = torch.tensor(
+            ids, device=env.device, dtype=torch.long
+        )
+    w = asset.data.body_link_ang_vel_w[:, env._taunt_head_body_ids, :]
+    return torch.exp(-((w.norm(dim=-1).mean(dim=-1)) / std) ** 2)
+
+
+def swagger_pose(
+    env: ManagerBasedRlEnv,
+    pitch_delta: float = -0.25,
+    roll_delta: float = 0.20,
+    std: float = 0.30,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Gaussian holding head_pitch / head_roll at fixed offsets from HOME.
+
+    Chin up and head cocked to one side — a tilted head reads smug. Deltas are
+    radians from the default pose. head_roll's mechanical range is only +/-25
+    deg, so keep |roll_delta| under ~0.38.
+
+    Returns (N,) in [0, 1] — POSITIVE weight.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    p = _taunt_measure(asset, *_taunt_neck_ids(env, asset, r".*head_pitch.*", "pitch"))
+    r = _taunt_measure(asset, *_taunt_neck_ids(env, asset, r".*head_roll.*", "roll"))
+    err = torch.cat([p - pitch_delta, r - roll_delta], dim=-1)
+    return torch.exp(-(err / std) ** 2).mean(dim=-1)
+
+
+def head_bob(
+    env: ManagerBasedRlEnv,
+    command_name: str = "twist",
+    pitch_amp: float = 0.20,
+    roll_amp: float = 0.15,
+    pitch_mult: float = 2.0,
+    roll_mult: float = 1.0,
+    std: float = 0.30,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Gaussian tracking a sinusoidal head pose locked to the shuffle phase.
+
+    Nods at `pitch_mult` x the sway frequency and rocks at `roll_mult` x. Reads
+    the phase off the OscillatingVelocityCommand, so head and feet stay locked
+    together whatever frequency that env happened to draw.
+
+    Returns (N,) in [0, 1] — POSITIVE weight.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    term = env.command_manager.get_term(command_name)
+    phase = term.phase  # type: ignore[attr-defined]
+    tp = pitch_amp * torch.sin(2.0 * math.pi * pitch_mult * phase).unsqueeze(-1)
+    tr = roll_amp * torch.sin(2.0 * math.pi * roll_mult * phase).unsqueeze(-1)
+    p = _taunt_measure(asset, *_taunt_neck_ids(env, asset, r".*head_pitch.*", "pitch"))
+    r = _taunt_measure(asset, *_taunt_neck_ids(env, asset, r".*head_roll.*", "roll"))
+    err = torch.cat([p - tp, r - tr], dim=-1)
+    return torch.exp(-(err / std) ** 2).mean(dim=-1)
+
+
+def _taunt_pair_ids(env: ManagerBasedRlEnv, asset, pattern: str, key: str):
+    """Like `_taunt_neck_ids`, plus a MIRROR SIGN per joint (+1 left, -1 right).
+
+    A left/right joint pair is mirrored in joint space, so driving both to the
+    same signed delta rotates them the same way in the world (the robot yaws
+    or leans). Feeding the left joint +x and the right joint -x is what reads
+    as a symmetric "in and out" — both toes swing out, then both swing in.
+    """
+    attr = f"_taunt_pair_{key}"
+    if not hasattr(env, attr):
+        ids, names = asset.find_joints_by_actuator_names([pattern])
+        name_to_id = {n: i for i, n in enumerate(asset.joint_names)}
+        bl = [name_to_id.get(f"passive_{n}_backlash") for n in names]
+        signs = [1.0 if "left" in n else -1.0 for n in names]
+        setattr(env, attr, (
+            torch.tensor(ids, device=env.device, dtype=torch.long),
+            torch.tensor([0 if b is None else b for b in bl],
+                         device=env.device, dtype=torch.long),
+            torch.tensor([0.0 if b is None else 1.0 for b in bl], device=env.device),
+            torch.tensor(signs, device=env.device),
+        ))
+    return getattr(env, attr)
+
+
+def leg_swivel(
+    env: ManagerBasedRlEnv,
+    command_name: str = "twist",
+    pattern: str = r".*hip_yaw.*",
+    key: str = "hip_yaw",
+    amp: float = 0.30,
+    mult: float = 1.0,
+    std: float = 0.15,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Gaussian tracking a MIRRORED sinusoid on a left/right leg joint pair.
+
+    Locked to the shuffle phase like `head_bob`, so the legs swivel in time
+    with the sway. `pattern` picks the joint: hip_yaw is toes pivoting in and
+    out (+/-25-30 deg of travel), hip_roll is knees splaying apart (+/-22 deg).
+
+    Keep `std` WELL UNDER `amp`. head_bob shipped with std 0.30 against an amp
+    of 0.20, which pays a motionless joint 64% of the maximum — there is then
+    almost nothing to gain by moving while action_rate charges real cost for
+    it, and the policy correctly stands still. std ~= amp/2 leaves the
+    do-nothing score near 2% and makes the motion the only way to score.
+
+    Returns (N,) in [0, 1] — POSITIVE weight.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    term = env.command_manager.get_term(command_name)
+    phase = term.phase  # type: ignore[attr-defined]
+    ids, bl_ids, bl_mask, signs = _taunt_pair_ids(env, asset, pattern, key)
+    wave = amp * torch.sin(2.0 * math.pi * mult * phase).unsqueeze(-1)
+    target = wave * signs.unsqueeze(0)
+    measured = _taunt_measure(asset, ids, bl_ids, bl_mask)
+    return torch.exp(-((measured - target) / std) ** 2).mean(dim=-1)
+
+
+def head_nod_strong(
+    env: ManagerBasedRlEnv,
+    command_name: str = "twist",
+    neck_amp: float = 0.45,
+    head_amp: float = 0.45,
+    mult: float = 1.0,
+    std: float = 0.25,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Big phase-locked UP/DOWN nod driving neck_pitch and head_pitch together.
+
+    `head_bob` nods head_pitch alone at 0.20 rad (11.5 deg) — barely visible.
+    Stacking neck_pitch and head_pitch in phase at 0.45 rad each gives a ~50
+    deg swing of the whole head-and-neck assembly, which is what actually reads
+    as an emphatic nod. Ranges allow it: neck_pitch is [-90, +60] deg and
+    head_pitch [-90, +90].
+
+    Both amplitudes are deltas from HOME, and negative pitch is UP on this
+    robot, so the nod is symmetric about the standing pose.
+
+    Returns (N,) in [0, 1] — POSITIVE weight.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    term = env.command_manager.get_term(command_name)
+    phase = term.phase  # type: ignore[attr-defined]
+    wave = torch.sin(2.0 * math.pi * mult * phase).unsqueeze(-1)
+    n = _taunt_measure(asset, *_taunt_neck_ids(env, asset, r".*neck_pitch.*", "neckp"))
+    h = _taunt_measure(asset, *_taunt_neck_ids(env, asset, r".*head_pitch.*", "pitch"))
+    err = torch.cat([n - neck_amp * wave, h - head_amp * wave], dim=-1)
+    return torch.exp(-(err / std) ** 2).mean(dim=-1)
+
+
+def _both_feet_airborne(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
+    """1.0 where NEITHER foot touches the ground, else 0.0. Shape (N,).
+
+    This is what separates a jump from a walk: a gait always keeps one foot
+    down, so requiring BOTH feet airborne cannot be satisfied by stepping
+    faster. It is a hard state gate, not a nudge — AGENTS.md's rule that what
+    counts as the maneuver belongs in a gate rather than a penalty.
+    """
+    if sensor_name not in env.scene.sensors:
+        return torch.zeros(env.num_envs, device=env.device)
+    found = env.scene.sensors[sensor_name].data.found[:, :2]
+    while found.dim() > 2:
+        found = found.sum(dim=-1)
+    return (found.sum(dim=-1) == 0).float()
+
+
+def airborne_forward_progress(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    upright_min: float = 0.7,
+    max_step_gain: float = 0.02,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Forward distance covered WHILE BOTH FEET ARE OFF THE GROUND.
+
+    Potential-based: pays the per-step delta in forward position, so it totals
+    the distance actually flown and pays exactly zero for holding any pose —
+    there is no state to camp in. Standing still earns nothing (delta = 0),
+    and a foot on the ground earns nothing (gate = 0), so the only way to
+    collect is to leave the ground moving forward.
+
+    Two guards against the obvious cheats:
+      - `upright_min` on cos(tilt) means a forward DIVE pays nothing; the robot
+        has to be roughly upright while airborne, so a launched faceplant is
+        worth zero rather than being the cheapest way to move forward fast.
+      - `max_step_gain` caps the per-step payout, so a single ballistic hurl
+        cannot bank an unbounded jackpot (AGENTS.md: no jackpots).
+
+    Returns (N,) — POSITIVE weight. Backward motion while airborne is charged,
+    which is what keeps it from hopping in place.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    x = asset.data.root_link_pos_w[:, 0]
+    if not hasattr(env, "_hop_prev_x"):
+        env._hop_prev_x = x.clone()
+    fresh = env.episode_length_buf <= 1
+    env._hop_prev_x[fresh] = x[fresh]
+    delta = (x - env._hop_prev_x).clamp(-max_step_gain, max_step_gain)
+    env._hop_prev_x = x.clone()
+
+    quat = asset.data.root_link_quat_w
+    cos_tilt = torch.nan_to_num(
+        1.0 - 2.0 * (quat[:, 1] ** 2 + quat[:, 2] ** 2), nan=1.0
+    )
+    upright = (cos_tilt > upright_min).float()
+    return delta * _both_feet_airborne(env, sensor_name) * upright
+
+
+def both_feet_flight_time(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    max_flight_s: float = 0.35,
+) -> torch.Tensor:
+    """Reward for time with both feet airborne, capped at `max_flight_s`.
+
+    The cap is the anti-flamingo clause: past the cap, staying up pays nothing
+    more, so parking in the air (or launching for maximum hang time and
+    crashing) stops being profitable. Small weight — this only has to make the
+    FIRST takeoff worth discovering; `airborne_forward_progress` is what shapes
+    the jump once it exists.
+
+    Returns (N,) in [0, 1] — POSITIVE weight.
+    """
+    air = _both_feet_airborne(env, sensor_name)
+    if not hasattr(env, "_hop_flight_t"):
+        env._hop_flight_t = torch.zeros(env.num_envs, device=env.device)
+    fresh = env.episode_length_buf <= 1
+    env._hop_flight_t[fresh] = 0.0
+    env._hop_flight_t = (env._hop_flight_t + env.step_dt) * air
+    return (env._hop_flight_t.clamp(max=max_flight_s) / max_flight_s) * air
+
+
+def position_hold_penalty(
+    env: ManagerBasedRlEnv,
+    free_radius: float = 0.08,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost on horizontal drift from the SPAWN position, with a free radius.
+
+    A shuffle is supposed to stay in one spot, but an oscillating VELOCITY
+    command only integrates to zero for a PERFECT tracker — real tracking error
+    accumulates, and the taunt/wild envs drift several cm/s as a result. Pinning
+    the position directly is what keeps the dance in frame.
+
+    `free_radius` must comfortably exceed the sway's own displacement
+    (amplitude / (2*pi*f)), or this term fights the dance it is supposed to
+    contain: inside the radius it is exactly zero, so the sway is untouched and
+    only genuine drift is charged.
+
+    Returns (N,) >= 0 — use a NEGATIVE weight (mjlab cost convention).
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    xy = asset.data.root_link_pos_w[:, :2]
+    if not hasattr(env, "_pos_hold_ref") or env._pos_hold_ref.shape[0] != env.num_envs:
+        env._pos_hold_ref = xy.clone()
+    just_reset = (env.episode_length_buf <= 1).unsqueeze(-1)
+    env._pos_hold_ref = torch.where(just_reset, xy, env._pos_hold_ref)
+    dist = torch.norm(xy - env._pos_hold_ref, dim=-1)
+    return torch.clamp(dist - free_radius, min=0.0)
+
+
+def reset_airborne(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    height_range: tuple[float, float] = (0.03, 0.07),
+    vz_range: tuple[float, float] = (0.4, 1.0),
+    vx_range: tuple[float, float] = (0.0, 0.0),
+    fraction_stages: list[dict] | None = None,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> None:
+    """Reverse curriculum: spawn a fraction of envs ALREADY IN THE AIR, rising.
+
+    A two-footed takeoff is not something a walking policy stumbles into — the
+    first hop run learned a high-stepping march and collected essentially zero
+    flight reward, because it never once experienced being airborne and so had
+    no gradient pointing at it. Starting episodes mid-flight inverts that: the
+    policy learns the LANDING first (which it does encounter), and the takeoff
+    is then the last mile rather than an unreachable prerequisite. AGENTS.md
+    records reverse-curriculum spawns as the reliable fix for exactly this.
+
+    The fraction decays over training, so the robot must progressively earn the
+    flight it was being handed.
+
+    Args:
+        height_range: metres ADDED to the spawn height.
+        vz_range: upward velocity (m/s) at spawn.
+        vx_range: body-forward velocity (m/s); leave (0, 0) for a hop in place.
+        fraction_stages: [{"step": int, "fraction": float}, ...] sorted by step.
+    """
+    if fraction_stages is None:
+        fraction_stages = [{"step": 0, "fraction": 0.6}]
+
+    step = env.common_step_counter
+    fraction = fraction_stages[0]["fraction"]
+    for stage in fraction_stages:
+        if step >= stage["step"]:
+            fraction = stage["fraction"]
+    if len(env_ids) == 0 or fraction <= 0.0:
+        return
+
+    n = max(1, int(len(env_ids) * fraction))
+    perm = torch.randperm(len(env_ids), device=env.device)[:n]
+    ids = env_ids[perm]
+
+    asset: Entity = env.scene[asset_cfg.name]
+
+    # Read yaw from qpos, not root_link_quat_w: after reset_base writes a new
+    # yaw, xquat is still the PREVIOUS episode's until sim.forward() runs, while
+    # qpos is fresh immediately (same hazard reset_with_forward_velocity documents).
+    q_adr = asset.data.indexing.free_joint_q_adr[3:7]
+    q = asset.data.data.qpos[ids][:, q_adr]
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    yaw = torch.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+    def _u(rng, k):
+        lo, hi = rng
+        return lo + torch.rand(k, device=env.device) * (hi - lo)
+
+    # Lift: add to the existing spawn height rather than assigning an absolute
+    # one, so terrain height and any spawn randomisation are preserved.
+    pos_adr = asset.data.indexing.free_joint_q_adr[0:3]
+    pose = asset.data.data.qpos[ids][:, pos_adr].clone()
+    pose[:, 2] += _u(height_range, n)
+    full_pose = torch.cat([pose, q], dim=-1)
+    asset.write_root_link_pose_to_sim(full_pose, env_ids=ids)
+
+    vz = _u(vz_range, n)
+    vx = _u(vx_range, n)
+    vel = torch.zeros(n, 6, device=env.device)
+    vel[:, 0] = vx * torch.cos(yaw)
+    vel[:, 1] = vx * torch.sin(yaw)
+    vel[:, 2] = vz
+    asset.write_root_link_velocity_to_sim(vel, env_ids=ids)

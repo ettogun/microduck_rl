@@ -67,6 +67,30 @@ from .microduck_roulade_env_cfg import (
     make_microduck_roulade_env_cfg,
     MicroduckRouladeRlCfg,
 )
+from .microduck_swivel_env_cfg import (
+    make_microduck_swivel_env_cfg,
+    MicroduckSwivelRlCfg,
+)
+from .microduck_taunt_env_cfg import (
+    make_microduck_taunt_env_cfg,
+    MicroduckTauntStareRlCfg,
+    MicroduckTauntGrooveRlCfg,
+    MicroduckTauntStrutRlCfg,
+)
+from .microduck_wild_env_cfg import (
+    make_microduck_wild_env_cfg,
+    MicroduckWildStepRlCfg,
+    MicroduckWildNodYawRlCfg,
+    MicroduckWildNodRollRlCfg,
+    MicroduckWildChaosRlCfg,
+    MicroduckWildShuffleRlCfg,
+)
+from .microduck_hop_env_cfg import (
+    make_microduck_hop_env_cfg,
+    MicroduckHopRlCfg,
+    MicroduckHopFwdRlCfg,
+    MicroduckHopPlaceRlCfg,
+)
 from .backlash import make_backlash_variant
 
 # Standard velocity task
@@ -225,6 +249,78 @@ register_mjlab_task(
     runner_cls=MicroduckOnPolicyRunner,
 )
 
+# Swivel — standing head reversal: feet planted, head turns to look backwards
+# over its own shoulder. Velocity recipe, standing, head_yaw carried to ±149°.
+register_mjlab_task(
+    task_id="Mjlab-Swivel-Flat-MicroDuck",
+    env_cfg=make_microduck_swivel_env_cfg(),
+    play_env_cfg=make_microduck_swivel_env_cfg(play=True),
+    rl_cfg=MicroduckSwivelRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Taunt — cocky side-to-side shuffle. Three variants of one idea (see the cfg
+# docstring); "cocky" is unmeasurable, so they are trained in parallel and
+# judged on video rather than on reward.
+for _v, _rl in (
+    ("stare", MicroduckTauntStareRlCfg),
+    ("groove", MicroduckTauntGrooveRlCfg),
+    ("strut", MicroduckTauntStrutRlCfg),
+):
+    register_mjlab_task(
+        task_id=f"Mjlab-Taunt-{_v.capitalize()}-MicroDuck",
+        env_cfg=make_microduck_taunt_env_cfg(_v),
+        play_env_cfg=make_microduck_taunt_env_cfg(_v, play=True),
+        rl_cfg=_rl,
+        runner_cls=MicroduckOnPolicyRunner,
+    )
+
+# Wild — the taunt with the motion actually turned up. The taunt runs all
+# converged to a gentle bob for three compounding reasons (tiny targets, a
+# tracking std wider than the amplitude, and a 10x action_rate ramp landing
+# right as the skill formed); see the cfg docstring. Judged on video.
+for _v, _rl in (
+    ("step", MicroduckWildStepRlCfg),
+    ("nodyaw", MicroduckWildNodYawRlCfg),
+    ("nodroll", MicroduckWildNodRollRlCfg),
+    ("chaos", MicroduckWildChaosRlCfg),
+    ("shuffle", MicroduckWildShuffleRlCfg),
+):
+    register_mjlab_task(
+        task_id=f"Mjlab-Wild-{_v.capitalize()}-MicroDuck",
+        env_cfg=make_microduck_wild_env_cfg(_v),
+        play_env_cfg=make_microduck_wild_env_cfg(_v, play=True),
+        rl_cfg=_rl,
+        runner_cls=MicroduckOnPolicyRunner,
+    )
+
+# Hop — repeated small forward jumps. Both feet off the ground at once is the
+# defining gate; see the cfg docstring for why it is repeated rather than a
+# single standing leap.
+# Hop v2 — `fwd` travels, `place` hops on the spot. Both carry the
+# reset_airborne reverse curriculum: run 1 never discovered a two-footed
+# takeoff and settled for a high-stepping walk (hop_progress 0.0038).
+for _v, _rl in (
+    ("fwd", MicroduckHopFwdRlCfg),
+    ("place", MicroduckHopPlaceRlCfg),
+):
+    register_mjlab_task(
+        task_id=f"Mjlab-Hop-{_v.capitalize()}-MicroDuck",
+        env_cfg=make_microduck_hop_env_cfg(_v),
+        play_env_cfg=make_microduck_hop_env_cfg(_v, play=True),
+        rl_cfg=_rl,
+        runner_cls=MicroduckOnPolicyRunner,
+    )
+
+# Kept so run 1's checkpoint in demo/hop/ can still be exported and played.
+register_mjlab_task(
+    task_id="Mjlab-Hop-Flat-MicroDuck",
+    env_cfg=make_microduck_hop_env_cfg("fwd"),
+    play_env_cfg=make_microduck_hop_env_cfg("fwd", play=True),
+    rl_cfg=MicroduckHopRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
 # Backlash variants — ±1° serial gear play per servo + encoder-through-backlash
 # actuator feedback and joint obs (see tasks/backlash.py). Each family keeps its
 # base task's collision model: Velocity → robot_walk_backlash.xml,
@@ -255,6 +351,7 @@ _BACKLASH_TASKS = (
     ("Mjlab-GroundPick-Flat-Backlash-MicroDuck", make_microduck_ground_pick_env_cfg, {}, MicroduckGroundPickRlCfg, _BL_ALLCOL),
     ("Mjlab-GroundPick-Rough-Backlash-MicroDuck", make_microduck_ground_pick_env_cfg, {"rough": True}, MicroduckGroundPickRlCfg, _BL_ALLCOL),
     ("Mjlab-BallKick-Flat-Backlash-MicroDuck", make_microduck_ball_kick_env_cfg, {}, MicroduckBallKickRlCfg, _BL_ALLCOL),
+    ("Mjlab-Swivel-Flat-Backlash-MicroDuck", make_microduck_swivel_env_cfg, {}, MicroduckSwivelRlCfg, _BL_WALK),
     ("Mjlab-Velocity-Flat-Backlash-MicroDuck-Rollers", make_microduck_velocity_rollers_env_cfg, {}, MicroduckRollersRlCfg, _BL_ROLLERS),
     ("Mjlab-Velocity-Swizzle-Backlash-MicroDuck", make_microduck_velocity_swizzle_env_cfg, {}, MicroduckSwizzleRlCfg, _BL_ROLLERS),
     ("Mjlab-RollerCrouch-Flat-Backlash-MicroDuck", make_microduck_roller_crouch_env_cfg, {}, MicroduckRollerCrouchRlCfg, _BL_ROLLERS),
